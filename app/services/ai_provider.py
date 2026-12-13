@@ -1,4 +1,5 @@
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 import hashlib
 import json
@@ -12,6 +13,7 @@ from app.services.chunker import estimate_tokens
 from app.services.prompts import (
     CUSTOM_SUMMARY_SYSTEM_PROMPT,
     DOCUMENT_INSIGHTS_SYSTEM_PROMPT,
+    RAG_CHAT_STREAM_SYSTEM_PROMPT,
     RAG_CHAT_SYSTEM_PROMPT,
 )
 
@@ -118,24 +120,26 @@ class AIProviderError(RuntimeError):
 
 
 def _call_provider(fn):
-    from openai import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
+    from openai import APIConnectionError, APIStatusError, APITimeoutError
 
     try:
         return fn()
-    except RateLimitError as exc:
-        raise AIProviderError(
-            429,
-            "You exhausted your token limits with the AI provider. Please wait for rate limits to reset or switch to local mode.",
-        ) from exc
     except APIStatusError as exc:
-        msg = str(exc)
-        lowered = msg.lower()
-        if exc.status_code in (402, 429) or any(
-            kw in lowered for kw in ("credit", "quota", "token", "limit", "insufficient", "afford")
-        ):
+        body = exc.body
+        error = body.get("error", body) if isinstance(body, dict) else None
+        message = error.get("message") if isinstance(error, dict) else None
+        msg = message if isinstance(message, str) and message.strip() else exc.message
+        if exc.status_code == 429:
             raise AIProviderError(
-                429 if exc.status_code == 429 else 402,
-                "You exhausted your token limits or credits with the AI provider. Please add credits or switch to local mode.",
+                429,
+                f"AI provider rate-limit or quota rejection (429): {msg}",
+            ) from exc
+        if exc.status_code == 402:
+            raise AIProviderError(
+                402,
+                "AI provider payment or request-budget rejection (402). "
+                f"Check the API key's spending limit and requested token budget, "
+                f"not just the account balance. Provider message: {msg}",
             ) from exc
         raise AIProviderError(502, f"AI provider error ({exc.status_code}): {msg}") from exc
     except (APIConnectionError, APITimeoutError) as exc:
@@ -555,6 +559,20 @@ def generate_grounded_rag_answer(
     )
 
     # Generate context-aware follow-up suggestions from top chunk topics
+    follow_ups = _build_context_follow_ups(contexts, q_terms)
+
+    payload = {
+        "answer": answer,
+        "follow_up_questions": follow_ups,
+        "model_used": "local-rag-v1",
+        "tokens_used": estimate_tokens(context_block + question),
+        "estimated_cost_usd": 0.0,
+    }
+    vault_cache.set(cache_key, payload)
+    return RagGenerationResult(**payload, cached=False)
+
+
+def _build_context_follow_ups(contexts: list[dict[str, Any]], q_terms: set[str]) -> list[str]:
     all_ctx_words = tokenize_words(" ".join(c["content"] for c in contexts[:3]))
     top_terms = [w for w, _ in Counter(all_ctx_words).most_common(6) if w not in q_terms]
     follow_ups: list[str] = []
@@ -564,15 +582,120 @@ def generate_grounded_rag_answer(
         follow_ups.append(f"How are {top_terms[0]} and {top_terms[1]} related in this context?")
     if len({c["document_id"] for c in contexts}) > 1:
         follow_ups.append("What are the key differences across the referenced documents?")
-    else:
+    elif contexts:
         follow_ups.append(f"Can you provide a detailed summary of {contexts[0]['filename']}?")
+    return follow_ups[:3]
+
+
+def _iter_word_chunks(text: str, step: int = 4) -> Iterator[str]:
+    words = text.split(" ")
+    for idx in range(0, len(words), step):
+        chunk_str = " ".join(words[idx : idx + step])
+        if idx + step < len(words):
+            chunk_str += " "
+        yield chunk_str
+
+
+def _iter_provider_stream(stream: Any) -> Iterator[Any]:
+    it = iter(stream)
+    while True:
+        try:
+            item = _call_provider(lambda: next(it))
+        except StopIteration:
+            return
+        yield item
+
+
+def stream_grounded_rag_answer(
+    question: str,
+    history: list[dict[str, str]],
+    contexts: list[dict[str, Any]],
+    settings: Settings,
+) -> Iterator[tuple[str, Any]]:
+    """Stream grounded RAG tokens live from the LLM (or fallback/cache) and yield final result."""
+    if not contexts or not settings.has_llm:
+        res = generate_grounded_rag_answer(
+            question=question,
+            history=history,
+            contexts=contexts,
+            settings=settings,
+        )
+        for chunk_str in _iter_word_chunks(res.answer):
+            yield ("token", chunk_str)
+        yield ("result", res)
+        return
+
+    cache_key = vault_cache.make_key(
+        f"rag:v3:{settings.ai_mode}:{settings.active_chat_model}",
+        {
+            "q": question.strip().lower(),
+            "h": [m["content"] for m in history[-2:]],
+            "c": [(c["document_id"], c["chunk_index"]) for c in contexts],
+        },
+    )
+    cached = vault_cache.get(cache_key)
+    if cached is not None:
+        res = RagGenerationResult(**cached, cached=True)
+        for chunk_str in _iter_word_chunks(res.answer):
+            yield ("token", chunk_str)
+        yield ("result", res)
+        return
+
+    context_block = "\n\n".join(
+        f"[Source {idx}] (Document: {c['filename']}, Page {c['page_number']}):\n{c['content']}"
+        for idx, c in enumerate(contexts, start=1)
+    )
+
+    client = build_llm_client(settings)
+    model_name = settings.active_chat_model
+    messages: list[dict[str, str]] = [{"role": "system", "content": RAG_CHAT_STREAM_SYSTEM_PROMPT}]
+    for turn in history[-6:]:
+        messages.append({"role": turn["role"], "content": turn["content"]})
+    messages.append(
+        {
+            "role": "user",
+            "content": f"Context Excerpts:\n{context_block}\n\nQuestion: {question}",
+        }
+    )
+
+    stream = _call_provider(
+        lambda: client.chat.completions.create(
+            model=model_name,
+            temperature=0.2,
+            max_tokens=1000,
+            stream=True,
+            stream_options={"include_usage": True},
+            messages=messages,  # type: ignore[arg-type]
+        )
+    )
+
+    answer_parts: list[str] = []
+    usage: Any = None
+    for chunk in _iter_provider_stream(stream):
+        chunk_usage = getattr(chunk, "usage", None)
+        if chunk_usage is not None:
+            usage = chunk_usage
+        choices = getattr(chunk, "choices", None) or []
+        if choices:
+            delta_obj = getattr(choices[0], "delta", None)
+            delta_text = getattr(delta_obj, "content", None)
+            if delta_text:
+                answer_parts.append(delta_text)
+                yield ("token", delta_text)
+
+    full_answer = "".join(answer_parts).strip() or "Unable to synthesize answer."
+    rate = 2.50 if "gpt-4o" in model_name and "mini" not in model_name else 0.30
+    tokens, cost = _extract_usage_cost(
+        usage, estimate_tokens(context_block + question + full_answer), rate
+    )
+    follow_ups = _build_context_follow_ups(contexts, set(tokenize_words(question)))
 
     payload = {
-        "answer": answer,
-        "follow_up_questions": follow_ups[:3],
-        "model_used": "local-rag-v1",
-        "tokens_used": estimate_tokens(context_block + question),
-        "estimated_cost_usd": 0.0,
+        "answer": full_answer,
+        "follow_up_questions": follow_ups,
+        "model_used": model_name,
+        "tokens_used": tokens,
+        "estimated_cost_usd": cost,
     }
     vault_cache.set(cache_key, payload)
-    return RagGenerationResult(**payload, cached=False)
+    yield ("result", RagGenerationResult(**payload, cached=False))

@@ -15,8 +15,9 @@ from app.schemas.chat import (
     ChatSessionDetailRead,
     ChatSessionRead,
 )
+from app.services.ai_provider import AIProviderError
 from app.services.quota import check_ai_quota
-from app.services.rag import execute_chat_turn
+from app.services.rag import execute_chat_turn, execute_chat_turn_stream
 
 router = APIRouter(prefix="/chat", tags=["Document Chat (RAG)"])
 
@@ -109,27 +110,34 @@ def ask_question_stream(
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat session not found.")
 
-    _user_msg, assistant_msg, cached = execute_chat_turn(
-        db=db,
-        session=session,
-        question=payload.question,
-        top_k=payload.top_k,
-        settings=settings,
-    )
-    assistant_data = ChatMessageRead.model_validate(assistant_msg).model_dump(mode="json")
-
     def _event_generator() -> Iterator[str]:
-        words = assistant_data["content"].split(" ")
-        step = 4
-        for idx in range(0, len(words), step):
-            chunk_str = " ".join(words[idx : idx + step])
-            if idx + step < len(words):
-                chunk_str += " "
-            yield f"event: token\ndata: {json.dumps({'delta': chunk_str})}\n\n"
-        done_payload = {
-            "message": assistant_data,
-            "cached": cached,
-        }
-        yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
+        try:
+            for event_type, data in execute_chat_turn_stream(
+                db=db,
+                session=session,
+                question=payload.question,
+                top_k=payload.top_k,
+                settings=settings,
+            ):
+                if event_type == "token":
+                    yield f"event: token\ndata: {json.dumps({'delta': data})}\n\n"
+                elif event_type == "done":
+                    _user_msg, assistant_msg, cached = data
+                    assistant_data = ChatMessageRead.model_validate(assistant_msg).model_dump(
+                        mode="json"
+                    )
+                    done_payload = {
+                        "message": assistant_data,
+                        "cached": cached,
+                    }
+                    yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
+        except AIProviderError as exc:
+            db.rollback()
+            err_payload = {"status_code": exc.status_code, "detail": exc.detail}
+            yield f"event: error\ndata: {json.dumps(err_payload)}\n\n"
 
-    return StreamingResponse(_event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

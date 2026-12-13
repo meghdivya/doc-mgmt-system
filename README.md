@@ -31,6 +31,16 @@ python -m venv .venv
 - **Local Vault Web UI**: http://127.0.0.1:8000
 - **Interactive Swagger / OpenAPI Docs**: http://127.0.0.1:8000/docs
 
+### Troubleshooting AI limits
+
+The app's daily token/cost quotas (`GET /api/v1/metrics/quotas`) are separate from
+your AI provider's account balance. Provider HTTP 402 errors can indicate an
+API-key spending limit or a request token budget that cannot be funded, even
+when the account has credits. HTTP 429 indicates a provider rate-limit or quota
+rejection. The app displays the provider's error message to distinguish these
+cases from other request failures. After resolving the reported cause, retry
+the chat or reprocess a failed document; restarting alone does not reprocess it.
+
 ## Enabling OpenAI, PostgreSQL & Redis (Production Stack)
 1. Copy `.env.example` to `.env` and set `OPENAI_API_KEY=sk-...`.
 2. Optional infrastructure via Docker:

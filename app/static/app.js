@@ -128,27 +128,34 @@ async function selectDocumentForInsights(docId) {
   await loadDocuments();
 }
 
+function appendCitations(div, citations = []) {
+  if (!citations.length) return;
+  const citeWrap = document.createElement("div");
+  citeWrap.className = "citations";
+  for (const c of citations) {
+    const item = document.createElement("div");
+    item.className = "citation-item";
+    item.innerHTML = `<strong>[Source ${c.source_index}]</strong> ${c.filename} (p.${c.page_number}, score ${c.score}) — ${c.excerpt}`;
+    citeWrap.appendChild(item);
+  }
+  div.appendChild(citeWrap);
+}
+
 function appendMessage(role, content, citations = []) {
   const container = document.getElementById("chatMessages");
   container.querySelector(".empty-state")?.remove();
 
   const div = document.createElement("div");
   div.className = `msg ${role}`;
-  div.textContent = content;
+  const body = document.createElement("div");
+  body.className = "msg-body";
+  body.textContent = content;
+  div.appendChild(body);
 
-  if (citations.length) {
-    const citeWrap = document.createElement("div");
-    citeWrap.className = "citations";
-    for (const c of citations) {
-      const item = document.createElement("div");
-      item.className = "citation-item";
-      item.innerHTML = `<strong>[Source ${c.source_index}]</strong> ${c.filename} (p.${c.page_number}, score ${c.score}) — ${c.excerpt}`;
-      citeWrap.appendChild(item);
-    }
-    div.appendChild(citeWrap);
-  }
+  appendCitations(div, citations);
   container.appendChild(div);
   container.scrollTop = container.scrollHeight;
+  return { div, body, container };
 }
 
 function renderFollowUps(questions = []) {
@@ -222,6 +229,7 @@ document.getElementById("chatForm").addEventListener("submit", async (e) => {
 
   const askBtn = document.getElementById("askBtn");
   askBtn.disabled = true;
+  let assistantEl = null;
   try {
     if (!state.sessionId) {
       const sess = await api("/api/v1/chat/sessions", {
@@ -232,17 +240,73 @@ document.getElementById("chatForm").addEventListener("submit", async (e) => {
       state.sessionId = sess.id;
       document.getElementById("sessionLabel").textContent = `Session #${sess.id}`;
     }
-    const res = await api(`/api/v1/chat/sessions/${state.sessionId}/messages`, {
+
+    const res = await fetch(`/api/v1/chat/sessions/${state.sessionId}/messages/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question }),
     });
-    const msg = res.assistant_message;
-    appendMessage("assistant", msg.content, msg.citations);
-    renderFollowUps(msg.follow_up_questions);
-    await loadHealthAndMetrics();
+    if (!res.ok) {
+      const text = await res.text();
+      let detail = text;
+      try {
+        detail = JSON.parse(text).detail || text;
+      } catch {}
+      throw new Error(detail || `HTTP ${res.status}`);
+    }
+
+    assistantEl = appendMessage("assistant", "");
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let doneMessage = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() || "";
+
+      for (const frame of frames) {
+        if (!frame.trim()) continue;
+        let eventName = "message";
+        const dataLines = [];
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trim());
+          }
+        }
+        if (!dataLines.length) continue;
+        const payload = JSON.parse(dataLines.join("\n"));
+
+        if (eventName === "token" && payload.delta) {
+          assistantEl.body.textContent += payload.delta;
+          assistantEl.container.scrollTop = assistantEl.container.scrollHeight;
+        } else if (eventName === "done" && payload.message) {
+          doneMessage = payload.message;
+          assistantEl.body.textContent = doneMessage.content;
+          appendCitations(assistantEl.div, doneMessage.citations || []);
+          renderFollowUps(doneMessage.follow_up_questions || []);
+          assistantEl.container.scrollTop = assistantEl.container.scrollHeight;
+        } else if (eventName === "error") {
+          throw new Error(payload.detail || "Streaming error");
+        }
+      }
+    }
+
+    if (doneMessage) {
+      await loadHealthAndMetrics();
+    }
   } catch (err) {
-    appendMessage("assistant", `Error: ${err.message}`);
+    if (assistantEl) {
+      assistantEl.body.textContent = `Error: ${err.message}`;
+    } else {
+      appendMessage("assistant", `Error: ${err.message}`);
+    }
   } finally {
     askBtn.disabled = false;
   }

@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 import time
 from typing import Any
 from sqlalchemy.orm import Session
@@ -7,6 +8,7 @@ from app.db.models import ChatMessage, ChatSession, Document, DocumentChunk, Pro
 from app.services.ai_provider import (
     embed_texts,
     generate_grounded_rag_answer,
+    stream_grounded_rag_answer,
     tokenize_words,
 )
 from app.services.vector_store import VectorSearchHit, get_vector_store
@@ -223,3 +225,108 @@ def execute_chat_turn(
     db.refresh(user_msg)
     db.refresh(assistant_msg)
     return user_msg, assistant_msg, rag_res.cached
+
+
+def execute_chat_turn_stream(
+    db: Session,
+    session: ChatSession,
+    question: str,
+    top_k: int | None,
+    settings: Settings,
+) -> Iterator[tuple[str, Any]]:
+    """Run multi-turn RAG cycle while streaming LLM tokens live, then persist messages & metrics."""
+    turn_start = time.perf_counter()
+
+    prior_messages = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.session_id == session.id)
+        .order_by(ChatMessage.id)
+        .all()
+    )
+
+    user_msg = ChatMessage(
+        session_id=session.id,
+        role="user",
+        content=question,
+        citations=[],
+        follow_up_questions=[],
+        latency_ms=0.0,
+        model_used="user",
+        tokens_used=0,
+        estimated_cost_usd=0.0,
+    )
+    db.add(user_msg)
+    db.flush()
+
+    search_query = contextualize_query(question, prior_messages)
+    k = top_k or settings.top_k_chunks
+    retrieved = retrieve_relevant_chunks(
+        db=db,
+        query=search_query,
+        document_ids=list(session.document_ids or []),
+        top_k=k,
+        settings=settings,
+    )
+
+    history_dicts = [{"role": m.role, "content": m.content} for m in prior_messages[-6:]]
+    citations_payload = [
+        {
+            "source_index": c["source_index"],
+            "document_id": c["document_id"],
+            "filename": c["filename"],
+            "page_number": c["page_number"],
+            "chunk_index": c["chunk_index"],
+            "score": c["score"],
+            "excerpt": c["excerpt"],
+        }
+        for c in retrieved
+    ]
+
+    rag_res = None
+    for event_type, data in stream_grounded_rag_answer(
+        question=question,
+        history=history_dicts,
+        contexts=retrieved,
+        settings=settings,
+    ):
+        if event_type == "token":
+            yield ("token", data)
+        elif event_type == "result":
+            rag_res = data
+
+    if rag_res is None:
+        return
+
+    latency_ms = round((time.perf_counter() - turn_start) * 1000, 2)
+    assistant_msg = ChatMessage(
+        session_id=session.id,
+        role="assistant",
+        content=rag_res.answer,
+        citations=citations_payload,
+        follow_up_questions=rag_res.follow_up_questions,
+        latency_ms=latency_ms,
+        model_used=rag_res.model_used,
+        tokens_used=rag_res.tokens_used,
+        estimated_cost_usd=rag_res.estimated_cost_usd,
+    )
+    db.add(assistant_msg)
+
+    if session.title == "Document Chat" and not prior_messages:
+        session.title = question[:60].strip()
+
+    target_doc_id = session.document_ids[0] if len(session.document_ids) == 1 else None
+    db.add(
+        ProcessingMetric(
+            document_id=target_doc_id,
+            stage="rag_query",
+            status="completed",
+            duration_ms=latency_ms,
+            chunks_created=len(retrieved),
+            tokens_used=rag_res.tokens_used,
+            estimated_cost_usd=rag_res.estimated_cost_usd,
+        )
+    )
+    db.commit()
+    db.refresh(user_msg)
+    db.refresh(assistant_msg)
+    yield ("done", (user_msg, assistant_msg, rag_res.cached))
