@@ -1,3 +1,8 @@
+from types import SimpleNamespace
+
+from app.services import ai_provider
+
+
 def test_single_doc_rag_chat_and_multi_turn_context(client):
     handbook = (
         "Vault Operations Handbook.\n\n"
@@ -144,4 +149,66 @@ def test_multi_chunk_section_expands_adjacent_chunk(client):
     combined = " ".join(c["excerpt"] for c in citations)
     assert len(citations) >= 2
     assert "Bonus Points" in combined or "Technical Excellence" in combined
+
+
+def test_local_chat_retrieves_background_after_topic_change(client, monkeypatch):
+    evidence = "Earlier batch engines wrote intermediate results to disk between jobs."
+    documents = [
+        ("background.txt", f"{evidence} The Nova engine reuses intermediate datasets in memory."),
+        ("recovery.txt", "Replicas recover lost partitions after hardware failures by replaying the lineage."),
+    ]
+    document_ids = [
+        client.post(
+            "/api/v1/documents/upload",
+            files={"file": (name, text.encode(), "text/plain")},
+        ).json()["id"]
+        for name, text in documents
+    ]
+    session_id = client.post(
+        "/api/v1/chat/sessions", json={"document_ids": document_ids}
+    ).json()["id"]
+    url = f"/api/v1/chat/sessions/{session_id}/messages"
+    previous_question = "How do replicas recover lost partitions?"
+    assert client.post(url, json={"question": previous_question}).status_code == 200
+
+    question = "What was there before Nova? What were the pitfalls? Why was Nova introduced?"
+    rewritten = "Earlier batch engines wrote intermediate results to disk between jobs Nova in memory"
+
+    def complete(**kwargs):
+        messages = kwargs["messages"]
+        if "response_format" not in kwargs:
+            assert question in messages[-1]["content"]
+            assert previous_question in messages[-1]["content"]
+            text, tokens = rewritten, 17
+        else:
+            assert evidence in messages[-1]["content"]
+            assert messages[-1]["content"].endswith(question)
+            text, tokens = '{"answer":"Earlier engines wrote to disk [Source 1]."}', 24
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=text))],
+            usage=SimpleNamespace(total_tokens=tokens),
+        )
+
+    def embed(*, input, **kwargs):
+        return SimpleNamespace(
+            data=[SimpleNamespace(embedding=ai_provider.local_embed_text(text)) for text in input],
+            usage=SimpleNamespace(total_tokens=5),
+        )
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8001/v1")
+    monkeypatch.setenv("LOCAL_INFERENCE", "true")
+    monkeypatch.setattr(
+        ai_provider,
+        "build_llm_client",
+        lambda settings: SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=complete)),
+            embeddings=SimpleNamespace(create=embed),
+        ),
+    )
+
+    response = client.post(url, json={"question": question, "top_k": 1})
+    assert response.status_code == 200
+    answer = response.json()["assistant_message"]
+    assert answer["citations"][0]["filename"] == "background.txt"
+    assert answer["tokens_used"] == 41
 

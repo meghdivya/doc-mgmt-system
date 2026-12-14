@@ -15,6 +15,7 @@ from app.services.prompts import (
     DOCUMENT_INSIGHTS_SYSTEM_PROMPT,
     RAG_CHAT_STREAM_SYSTEM_PROMPT,
     RAG_CHAT_SYSTEM_PROMPT,
+    RAG_SEARCH_QUERY_PROMPT,
 )
 
 STOPWORDS = {
@@ -147,7 +148,7 @@ def _call_provider(fn):
 
 
 def build_llm_client(settings: Settings):
-    """Build an OpenAI-compatible client configured for OpenRouter or OpenAI."""
+    """Build a client for OpenRouter, OpenAI, or a self-hosted compatible endpoint."""
     from openai import OpenAI
 
     if settings.openrouter_api_key:
@@ -159,7 +160,10 @@ def build_llm_client(settings: Settings):
                 "X-Title": settings.openrouter_site_name,
             },
         )
-    return OpenAI(api_key=settings.openai_api_key)
+    return OpenAI(
+        api_key=settings.openai_api_key or "local-not-required",
+        base_url=settings.openai_base_url or None,
+    )
 
 
 def _parse_json_object(raw_content: str | None) -> dict[str, Any]:
@@ -183,6 +187,8 @@ def _parse_json_object(raw_content: str | None) -> dict[str, Any]:
 
 def _extract_usage_cost(usage: Any, fallback_tokens: int, rate_per_million: float) -> tuple[int, float]:
     tokens = getattr(usage, "total_tokens", 0) or fallback_tokens
+    if rate_per_million == 0:
+        return int(tokens), 0.0
     provider_cost = getattr(usage, "cost", None)
     if provider_cost is not None:
         return int(tokens), round(float(provider_cost), 8)
@@ -193,7 +199,7 @@ def embed_texts(texts: list[str], settings: Settings) -> tuple[list[list[float]]
     """Embed batch of strings with caching; uses OpenRouter/OpenAI if configured, else local hashing."""
     results: list[list[float] | None] = [None] * len(texts)
     missing_indices: list[int] = []
-    emb_ns = f"emb:{settings.ai_mode}:{settings.active_embedding_model}"
+    emb_ns = f"emb:{settings.ai_mode}:{settings.openai_base_url}:{settings.active_embedding_model}"
 
     for i, text in enumerate(texts):
         cache_key = vault_cache.make_key(emb_ns, text)
@@ -214,10 +220,13 @@ def embed_texts(texts: list[str], settings: Settings) -> tuple[list[list[float]]
                 lambda: client.embeddings.create(
                     model=settings.active_embedding_model,
                     input=batch_inputs,
+                    encoding_format="float",
                 )
             )
             fallback_tok = sum(estimate_tokens(t) for t in batch_inputs)
-            tokens_used, cost_usd = _extract_usage_cost(resp.usage, fallback_tok, 0.02)
+            tokens_used, cost_usd = _extract_usage_cost(
+                resp.usage, fallback_tok, 0.0 if settings.local_inference else 0.02
+            )
             for idx, item in zip(missing_indices, resp.data):
                 vec = list(item.embedding)
                 results[idx] = vec
@@ -320,7 +329,7 @@ def generate_document_insights(text: str, settings: Settings) -> InsightGenerati
                 model=model_name,
                 response_format={"type": "json_object"},
                 temperature=0.2,
-                max_tokens=900,
+                max_tokens=settings.chat_max_tokens if settings.local_inference else 900,
                 messages=[
                     {"role": "system", "content": DOCUMENT_INSIGHTS_SYSTEM_PROMPT},
                     {"role": "user", "content": f"Document content:\n\n{excerpt}"},
@@ -329,7 +338,9 @@ def generate_document_insights(text: str, settings: Settings) -> InsightGenerati
         )
         data = _parse_json_object(resp.choices[0].message.content)
         rate = 2.50 if "gpt-4o" in model_name and "mini" not in model_name else 0.30
-        tokens, cost = _extract_usage_cost(resp.usage, estimate_tokens(excerpt), rate)
+        tokens, cost = _extract_usage_cost(
+            resp.usage, estimate_tokens(excerpt), 0.0 if settings.local_inference else rate
+        )
         return InsightGenerationResult(
             summary=data.get("summary") or "Summary unavailable.",
             key_insights=list(data.get("key_insights") or [])[:5],
@@ -352,7 +363,7 @@ def generate_custom_summary(
     settings: Settings,
 ) -> CustomSummaryResult:
     cache_key = vault_cache.make_key(
-        f"sum:{settings.ai_mode}:{settings.active_chat_model}",
+        f"sum:{settings.ai_mode}:{settings.openai_base_url}:{settings.active_chat_model}",
         {"h": hashlib.sha256(text[:10000].encode("utf-8")).hexdigest(), "l": length, "f": focus, "t": tone},
     )
     cached = vault_cache.get(cache_key)
@@ -368,7 +379,7 @@ def generate_custom_summary(
             lambda: client.chat.completions.create(
                 model=model_name,
                 temperature=0.2,
-                max_tokens=900,
+                max_tokens=settings.chat_max_tokens if settings.local_inference else 900,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": excerpt},
@@ -377,7 +388,9 @@ def generate_custom_summary(
         )
         summary_text = (resp.choices[0].message.content or "").strip()
         rate = 2.50 if "gpt-4o" in model_name and "mini" not in model_name else 0.30
-        tokens, cost = _extract_usage_cost(resp.usage, estimate_tokens(excerpt), rate)
+        tokens, cost = _extract_usage_cost(
+            resp.usage, estimate_tokens(excerpt), 0.0 if settings.local_inference else rate
+        )
         payload = {
             "summary": summary_text,
             "model_used": model_name,
@@ -420,6 +433,42 @@ def generate_custom_summary(
     return CustomSummaryResult(**payload, cached=False)
 
 
+def rewrite_rag_query(question: str, earlier_questions: list[str], settings: Settings) -> tuple[str, int]:
+    """Rephrase a local chat question for evidence retrieval, not for answer generation."""
+    earlier = "\n".join(q[:1000] for q in earlier_questions[-2:])
+    request = f"Latest question:\n{question}"
+    if earlier:
+        request += f"\n\nEarlier questions:\n{earlier}"
+    cache_key = vault_cache.make_key(
+        f"rag-search:v2:{settings.openai_base_url}:{settings.active_chat_model}", request
+    )
+    cached = vault_cache.get(cache_key)
+    if isinstance(cached, str):
+        return cached, 0
+
+    client = build_llm_client(settings)
+    response = _call_provider(
+        lambda: client.chat.completions.create(
+            model=settings.active_chat_model,
+            messages=[
+                {"role": "system", "content": RAG_SEARCH_QUERY_PROMPT.strip()},
+                {"role": "user", "content": request},
+            ],
+            temperature=0,
+            max_tokens=384,
+        )
+    )
+    query = " ".join((response.choices[0].message.content or "").split()) if response.choices else ""
+    if not query:
+        raise AIProviderError(502, "The local chat model returned an empty document search query.")
+
+    tokens, _ = _extract_usage_cost(
+        response.usage, estimate_tokens(RAG_SEARCH_QUERY_PROMPT + request + query), 0.0
+    )
+    vault_cache.set(cache_key, query)
+    return query, tokens
+
+
 def generate_grounded_rag_answer(
     question: str,
     history: list[dict[str, str]],
@@ -443,7 +492,7 @@ def generate_grounded_rag_answer(
         )
 
     cache_key = vault_cache.make_key(
-        f"rag:v3:{settings.ai_mode}:{settings.active_chat_model}",
+        f"rag:v3:{settings.ai_mode}:{settings.openai_base_url}:{settings.active_chat_model}",
         {
             "q": question.strip().lower(),
             "h": [m["content"] for m in history[-2:]],
@@ -476,7 +525,7 @@ def generate_grounded_rag_answer(
                 model=model_name,
                 response_format={"type": "json_object"},
                 temperature=0.2,
-                max_tokens=1000,
+                max_tokens=settings.chat_max_tokens,
                 messages=messages,  # type: ignore[arg-type]
             )
         )
@@ -484,7 +533,8 @@ def generate_grounded_rag_answer(
         parsed = _parse_json_object(raw_text)
         rate = 2.50 if "gpt-4o" in model_name and "mini" not in model_name else 0.30
         tokens, cost = _extract_usage_cost(
-            resp.usage, estimate_tokens(context_block + question), rate
+            resp.usage, estimate_tokens(context_block + question),
+            0.0 if settings.local_inference else rate,
         )
         payload = {
             "answer": parsed.get("answer") or raw_text.strip() or "Unable to synthesize answer.",
@@ -626,7 +676,7 @@ def stream_grounded_rag_answer(
         return
 
     cache_key = vault_cache.make_key(
-        f"rag:v3:{settings.ai_mode}:{settings.active_chat_model}",
+        f"rag:v3:{settings.ai_mode}:{settings.openai_base_url}:{settings.active_chat_model}",
         {
             "q": question.strip().lower(),
             "h": [m["content"] for m in history[-2:]],
@@ -662,7 +712,7 @@ def stream_grounded_rag_answer(
         lambda: client.chat.completions.create(
             model=model_name,
             temperature=0.2,
-            max_tokens=1000,
+            max_tokens=settings.chat_max_tokens,
             stream=True,
             stream_options={"include_usage": True},
             messages=messages,  # type: ignore[arg-type]
@@ -686,7 +736,8 @@ def stream_grounded_rag_answer(
     full_answer = "".join(answer_parts).strip() or "Unable to synthesize answer."
     rate = 2.50 if "gpt-4o" in model_name and "mini" not in model_name else 0.30
     tokens, cost = _extract_usage_cost(
-        usage, estimate_tokens(context_block + question + full_answer), rate
+        usage, estimate_tokens(context_block + question + full_answer),
+        0.0 if settings.local_inference else rate,
     )
     follow_ups = _build_context_follow_ups(contexts, set(tokenize_words(question)))
 

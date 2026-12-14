@@ -8,6 +8,7 @@ from app.db.models import ChatMessage, ChatSession, Document, DocumentChunk, Pro
 from app.services.ai_provider import (
     embed_texts,
     generate_grounded_rag_answer,
+    rewrite_rag_query,
     stream_grounded_rag_answer,
     tokenize_words,
 )
@@ -74,28 +75,35 @@ def retrieve_relevant_chunks(
     scored.sort(key=lambda item: item[0], reverse=True)
     selected = scored[:top_k]
 
-    # Expand top 2 hits with their immediate next chunk on the same page right after each hit
+    # Keep continuations of a strong match together without increasing the context budget.
+    remaining = 2
+    lookahead = 2 if settings.local_inference and settings.ai_mode == "openai-compatible" else 1
     selected_keys = {(h.document_id, h.chunk_index) for _s, h in selected}
     expanded: list[tuple[float, VectorSearchHit]] = []
     for idx, (score, h) in enumerate(selected):
         expanded.append((score, h))
-        if idx < 2 and (h.document_id, h.chunk_index + 1) not in selected_keys:
-            row = (
+        if idx < 2 and remaining:
+            rows = (
                 db.query(DocumentChunk, Document.filename)
                 .join(Document, DocumentChunk.document_id == Document.id)
                 .filter(
                     DocumentChunk.document_id == h.document_id,
                     DocumentChunk.page_number == h.page_number,
-                    DocumentChunk.chunk_index == h.chunk_index + 1,
+                    DocumentChunk.chunk_index > h.chunk_index,
+                    DocumentChunk.chunk_index <= h.chunk_index + lookahead,
                     Document.status == "completed",
                 )
-                .first()
+                .order_by(DocumentChunk.chunk_index)
+                .all()
             )
-            if row is not None:
-                chunk, filename = row
+            for chunk, filename in rows:
+                key = (chunk.document_id, chunk.chunk_index)
+                if key in selected_keys:
+                    continue
+                continuation_score = score * 0.95 ** (chunk.chunk_index - h.chunk_index)
                 expanded.append(
                     (
-                        score * 0.95,
+                        continuation_score,
                         VectorSearchHit(
                             chunk_id=chunk.id,
                             document_id=chunk.document_id,
@@ -103,11 +111,14 @@ def retrieve_relevant_chunks(
                             page_number=chunk.page_number,
                             chunk_index=chunk.chunk_index,
                             content=chunk.content,
-                            score=score * 0.95,
+                            score=continuation_score,
                         ),
                     )
                 )
-                selected_keys.add((h.document_id, h.chunk_index + 1))
+                selected_keys.add(key)
+                remaining -= 1
+                if not remaining:
+                    break
 
     results: list[dict[str, Any]] = []
     for idx, (score, hit) in enumerate(expanded, start=1):
@@ -127,6 +138,30 @@ def retrieve_relevant_chunks(
             }
         )
     return results
+
+
+def _retrieve_chat_context(
+    db: Session,
+    session: ChatSession,
+    question: str,
+    prior_messages: list[ChatMessage],
+    top_k: int | None,
+    settings: Settings,
+) -> tuple[list[dict[str, Any]], int]:
+    rewrite_tokens = 0
+    if settings.local_inference and settings.ai_mode == "openai-compatible":
+        earlier_questions = [m.content for m in prior_messages if m.role == "user"]
+        search_query, rewrite_tokens = rewrite_rag_query(question, earlier_questions, settings)
+    else:
+        search_query = contextualize_query(question, prior_messages)
+    retrieved = retrieve_relevant_chunks(
+        db=db,
+        query=search_query,
+        document_ids=list(session.document_ids or []),
+        top_k=top_k or settings.top_k_chunks,
+        settings=settings,
+    )
+    return retrieved, rewrite_tokens
 
 
 def execute_chat_turn(
@@ -160,14 +195,8 @@ def execute_chat_turn(
     db.add(user_msg)
     db.flush()
 
-    search_query = contextualize_query(question, prior_messages)
-    k = top_k or settings.top_k_chunks
-    retrieved = retrieve_relevant_chunks(
-        db=db,
-        query=search_query,
-        document_ids=list(session.document_ids or []),
-        top_k=k,
-        settings=settings,
+    retrieved, rewrite_tokens = _retrieve_chat_context(
+        db, session, question, prior_messages, top_k, settings
     )
 
     history_dicts = [{"role": m.role, "content": m.content} for m in prior_messages[-6:]]
@@ -177,6 +206,7 @@ def execute_chat_turn(
         contexts=retrieved,
         settings=settings,
     )
+    tokens_used = rag_res.tokens_used + rewrite_tokens
 
     citations_payload = [
         {
@@ -200,7 +230,7 @@ def execute_chat_turn(
         follow_up_questions=rag_res.follow_up_questions,
         latency_ms=latency_ms,
         model_used=rag_res.model_used,
-        tokens_used=rag_res.tokens_used,
+        tokens_used=tokens_used,
         estimated_cost_usd=rag_res.estimated_cost_usd,
     )
     db.add(assistant_msg)
@@ -217,7 +247,7 @@ def execute_chat_turn(
             status="completed",
             duration_ms=latency_ms,
             chunks_created=len(retrieved),
-            tokens_used=rag_res.tokens_used,
+            tokens_used=tokens_used,
             estimated_cost_usd=rag_res.estimated_cost_usd,
         )
     )
@@ -258,14 +288,8 @@ def execute_chat_turn_stream(
     db.add(user_msg)
     db.flush()
 
-    search_query = contextualize_query(question, prior_messages)
-    k = top_k or settings.top_k_chunks
-    retrieved = retrieve_relevant_chunks(
-        db=db,
-        query=search_query,
-        document_ids=list(session.document_ids or []),
-        top_k=k,
-        settings=settings,
+    retrieved, rewrite_tokens = _retrieve_chat_context(
+        db, session, question, prior_messages, top_k, settings
     )
 
     history_dicts = [{"role": m.role, "content": m.content} for m in prior_messages[-6:]]
@@ -297,6 +321,7 @@ def execute_chat_turn_stream(
     if rag_res is None:
         return
 
+    tokens_used = rag_res.tokens_used + rewrite_tokens
     latency_ms = round((time.perf_counter() - turn_start) * 1000, 2)
     assistant_msg = ChatMessage(
         session_id=session.id,
@@ -306,7 +331,7 @@ def execute_chat_turn_stream(
         follow_up_questions=rag_res.follow_up_questions,
         latency_ms=latency_ms,
         model_used=rag_res.model_used,
-        tokens_used=rag_res.tokens_used,
+        tokens_used=tokens_used,
         estimated_cost_usd=rag_res.estimated_cost_usd,
     )
     db.add(assistant_msg)
@@ -322,7 +347,7 @@ def execute_chat_turn_stream(
             status="completed",
             duration_ms=latency_ms,
             chunks_created=len(retrieved),
-            tokens_used=rag_res.tokens_used,
+            tokens_used=tokens_used,
             estimated_cost_usd=rag_res.estimated_cost_usd,
         )
     )

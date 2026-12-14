@@ -31,6 +31,76 @@ def test_parse_fenced_and_plain_json():
     assert parsed["follow_up_questions"] == ["Next?"]
 
 
+def test_local_compatible_endpoint_without_api_key():
+    settings = Settings(
+        _env_file=None, OPENROUTER_API_KEY="", OPENAI_API_KEY="",
+        OPENAI_BASE_URL="http://127.0.0.1:8001/v1",
+        OPENAI_CHAT_MODEL="openai/gpt-oss-20b",
+        OPENAI_EMBEDDING_MODEL="sentence-transformers/all-MiniLM-L6-v2",
+    )
+    assert settings.has_llm
+    assert settings.ai_mode == "openai-compatible"
+    assert settings.active_chat_model == "openai/gpt-oss-20b"
+    assert settings.active_embedding_model == "sentence-transformers/all-MiniLM-L6-v2"
+    with build_llm_client(settings) as local:
+        assert str(local.base_url) == "http://127.0.0.1:8001/v1/"
+
+
+def test_local_embeddings_use_learned_provider_and_zero_cost(client, monkeypatch):
+    from types import SimpleNamespace
+    import app.services.ai_provider as provider
+
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            data=[SimpleNamespace(embedding=[0.6, 0.8])],
+            usage=SimpleNamespace(total_tokens=5, cost=99),
+        )
+
+    fake = SimpleNamespace(embeddings=SimpleNamespace(create=create))
+    monkeypatch.setattr(provider, "build_llm_client", lambda settings: fake)
+    settings = Settings(
+        _env_file=None, OPENAI_BASE_URL="http://127.0.0.1:8001/v1", LOCAL_INFERENCE=True,
+    )
+    vectors, tokens, cost = provider.embed_texts(["A local learned embedding."], settings)
+    assert vectors == [[0.6, 0.8]]
+    assert tokens == 5
+    assert cost == 0
+    assert calls[0]["encoding_format"] == "float"
+    provider.embed_texts(["A local learned embedding."], settings)
+    assert len(calls) == 1
+    other_endpoint = settings.model_copy(update={"openai_base_url": "http://127.0.0.1:8002/v1"})
+    provider.embed_texts(["A local learned embedding."], other_endpoint)
+    assert len(calls) == 2
+
+
+def test_local_chat_budget_and_zero_cost(client, monkeypatch):
+    from types import SimpleNamespace
+    import app.services.ai_provider as provider
+
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"summary":"Local summary."}'))],
+            usage=SimpleNamespace(total_tokens=42, cost=99),
+        )
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(provider, "build_llm_client", lambda settings: fake)
+    settings = Settings(
+        _env_file=None, OPENAI_BASE_URL="http://127.0.0.1:8001/v1",
+        LOCAL_INFERENCE=True, CHAT_MAX_TOKENS=4096,
+    )
+    result = provider.generate_document_insights("RDD lineage permits recovery.", settings)
+    assert result.summary == "Local summary."
+    assert result.estimated_cost_usd == 0
+    assert calls[0]["max_tokens"] == 4096
+
+
 def test_provider_token_exhaustion_returns_clear_error(client, monkeypatch):
     import httpx
     from openai import APIStatusError

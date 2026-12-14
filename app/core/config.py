@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     )
 
     openai_api_key: str | None = Field(default=None, alias="OPENAI_API_KEY")
+    openai_base_url: str | None = Field(default=None, alias="OPENAI_BASE_URL")
+    local_inference: bool = Field(default=False, alias="LOCAL_INFERENCE")
+    chat_max_tokens: int = Field(default=1000, ge=1, alias="CHAT_MAX_TOKENS")
     openai_chat_model: str = Field(default="gpt-4o-mini", alias="OPENAI_CHAT_MODEL")
     openai_embedding_model: str = Field(
         default="text-embedding-3-small", alias="OPENAI_EMBEDDING_MODEL"
@@ -66,12 +69,14 @@ class Settings(BaseSettings):
 
     @property
     def has_llm(self) -> bool:
-        return bool(self.openrouter_api_key or self.openai_api_key)
+        return bool(self.openrouter_api_key or self.openai_api_key or self.openai_base_url)
 
     @property
     def ai_mode(self) -> str:
         if self.openrouter_api_key:
             return "openrouter"
+        if self.openai_base_url:
+            return "openai-compatible"
         if self.openai_api_key:
             return "openai"
         return "local"
@@ -80,7 +85,7 @@ class Settings(BaseSettings):
     def active_chat_model(self) -> str:
         if self.openrouter_api_key:
             return self.openrouter_chat_model
-        if self.openai_api_key:
+        if self.openai_api_key or self.openai_base_url:
             return self.openai_chat_model
         return "local-rag-v1"
 
@@ -88,7 +93,7 @@ class Settings(BaseSettings):
     def active_embedding_model(self) -> str:
         if self.openrouter_api_key:
             return self.openrouter_embedding_model
-        if self.openai_api_key:
+        if self.openai_api_key or self.openai_base_url:
             return self.openai_embedding_model
         return "local-hash-256"
 

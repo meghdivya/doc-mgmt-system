@@ -10,6 +10,14 @@ from app.main import create_app
 from app.services.vector_store import reset_vector_stores
 
 
+@pytest.fixture(autouse=True)
+def isolate_local_deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "")
+    monkeypatch.setenv("LOCAL_INFERENCE", "false")
+    monkeypatch.setenv("CHAT_MAX_TOKENS", "1000")
+    monkeypatch.setenv("CACHE_DB_PATH", str(tmp_path / "cache.db"))
+
+
 @pytest.fixture
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[TestClient, None, None]:
     vault_cache.clear()

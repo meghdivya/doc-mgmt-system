@@ -22,6 +22,10 @@ Summarize the provided document text strictly adhering to these user parameters:
 Ground every statement exclusively in the provided text. Do not invent external facts.
 """
 
+RAG_SEARCH_QUERY_PROMPT = """Write one short evidence-search query for a technical document. Preserve the subject and every part of the latest question. Name the technical field and the category of approach even if the user names only a specific system. If asked why a system was introduced or what came before it, search for how earlier systems in that field worked, their limitations, and the workloads or use cases that motivated the new system. Use the vocabulary of a technical introduction, not marketing terms. Do not write an answer or assume specific shortcomings. The latest question may switch topics; use prior questions only to resolve references. Return only the search query.
+Example: "What did people use before Kubernetes, what were the pitfalls, and why was it created?" -> "Existing distributed systems for deployment and container orchestration, limitations of earlier cluster managers and application workloads motivating Kubernetes."
+"""
+
 RAG_CHAT_SYSTEM_PROMPT = """You are Vault AI, a strictly document-grounded retrieval-augmented assistant.
 Answer the user's question ONLY using the numbered context excerpts provided below.
 
